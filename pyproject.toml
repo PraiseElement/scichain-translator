@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scichain-translator"
+version = "0.3.0"
+description = "Hybrid multi-hop back-translation tool with scientific entity preservation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.35.0",
+    "argostranslate>=1.9.6",
+    "deep-translator>=1.11.4",
+    "deepl>=1.18.0",
+    "python-docx>=1.1.2",
+    "pypdf>=5.0.0",
+    "pandas>=2.2.0",
+    "openpyxl>=3.1.2",
+    "PyYAML>=6.0.1",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+nllb = [
+    "ctranslate2>=4.0.0",
+    "sentencepiece>=0.2.0",
+    "huggingface-hub>=0.23.0",
+]
+google-cloud = [
+    "google-cloud-translate>=3.15.0",
+]
+nlp = [
+    "spacy>=3.7.0",
+    "scispacy>=0.5.4",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+scichain = "scichain.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

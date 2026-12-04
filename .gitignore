@@ -1,0 +1,20 @@
+# Secrets & local credentials (NEVER commit)
+.streamlit/secrets.toml
+.env
+*.env
+
+# Python / virtualenvs / caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Runtime SQLite checkpoints
+.scichain_checkpoints/
+*.db
+*.db-wal
+*.db-shm

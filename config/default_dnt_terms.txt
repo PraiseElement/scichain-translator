@@ -1,0 +1,34 @@
+# Default Do-Not-Translate (DNT) Scientific Glossary
+# Add one term per line. Lines starting with # are ignored.
+DMSO
+PBS
+EDTA
+PCR
+RT-PCR
+ELISA
+HPLC
+GC-MS
+LC-MS
+NMR
+FT-IR
+PET-CT
+18F-FDG
+[18F]FDG
+PSMA
+IC50
+EC50
+LD50
+MIC
+MBC
+ANOVA
+RMSD
+MM-GBSA
+MM-PBSA
+CDK1
+InhA
+NADH
+NADPH
+ATP
+DNA
+RNA
+mRNA

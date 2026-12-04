@@ -1,0 +1,5 @@
+# Optional offline local translation backends (not needed on Streamlit Cloud)
+argostranslate>=1.9.6
+ctranslate2>=4.0.0
+sentencepiece>=0.2.0
+spacy>=3.7.0

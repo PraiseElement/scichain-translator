@@ -1,0 +1,52 @@
+# Scientific Entity Masker — Deterministic Regex Rules (Layer 1)
+# Loaded automatically by scichain.masker.ScientificMasker.
+
+patterns:
+  citation:
+    category: CITATION
+    regex: '\([A-Z][A-Za-z\-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z\-]+|\s+et\s+al\.?)?,\s*\d{4}[a-z]?(?:;\s*[A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?,\s*\d{4}[a-z]?)*\)|\[\d+(?:\s*[-–,]\s*\d+)*\]'
+    flags: []
+
+  radiotracer:
+    category: RADIOTRACER
+    regex: '(?:\[\d{1,3}m?[A-Z][a-z]?\][\-\s]?[A-Za-z0-9\-]+|\b\d{1,3}m?[A-Z][a-z]?-[A-Z][A-Za-z0-9\-]{1,})'
+    flags: []
+
+  iupac:
+    category: CHEMICAL_IUPAC
+    regex: '(?:\(\d+[RS](?:,\d+[RS])*\)-|\b(?:[N,O,S](?:,[N,O,S])*|\d+(?:,\d+)*)-)[A-Za-z0-9,\-\(\)\[\]]{3,}(?:\s+(?:acid|ester|ether|salt|chloride|sulfate|sulphate|oxide|hydroxide|acetate|citrate|phosphate|nitrate|amine|amide))?'
+    flags: ["IGNORECASE"]
+
+  formula:
+    category: CHEMICAL_FORMULA
+    regex: '\b(?:(?:[A-Z][a-z]?\d*|\([A-Z][a-zA-Z0-9]+\)\d*){2,}(?:[+-]|\d+[+-])?)\b'
+    flags: []
+
+  measurement:
+    category: MEASUREMENT
+    regex: '(?:\b[pP]\s*[<>=≤≥]\s*0?\.\d+\b)|(?:\b\d+(?:\.\d+)?(?:\s*[±]\s*\d+(?:\.\d+)?)?\s*(?:mg/kg|µg/mL|ug/mL|mg/mL|ng/mL|g/L|mg/L|mmol/L|µmol/L|mol/L|mM|µM|uM|nM|pM|kDa|Da|mL|µL|uL|kg|mg|µg|ug|ng|pg|nm|µm|mm|cm|ns|ps|ms|kV|mV|MHz|kHz|Hz|MBq|GBq|mCi|µCi|°C|°F|K|rpm|%|kcal/mol|kJ/mol|Å)(?!\w))'
+    flags: []
+
+  abbrev_binomial:
+    category: BINOMIAL_SPECIES
+    regex: '\b([A-Z])\.\s+([a-z]{3,24})\b'
+    flags: []
+
+  full_binomial:
+    category: BINOMIAL_SPECIES
+    regex: '\b([A-Z][a-z]{2,24})\s+([a-z]{3,24})(?:\s+(?:var\.|subsp\.|ssp\.|f\.)\s+[a-z]{3,20})?\b'
+    flags: []
+
+known_nodigit_formulas:
+  - NaCl
+  - KCl
+  - HCl
+  - NaOH
+  - KOH
+  - CuO
+  - ZnO
+  - MgO
+  - CaO
+  - FeO
+  - CO
+  - NO
