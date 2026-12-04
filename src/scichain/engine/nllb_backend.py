@@ -31,6 +31,7 @@ class NLLBOfflineTranslator(BaseTranslator):
     name = "nllb200-offline"
     is_offline = True
     supports_html_tags = False
+    uses_native_batch = True
     max_concurrency = 1
     supported_languages = set(FLORES200_CODES.keys())
 

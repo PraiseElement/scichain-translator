@@ -101,8 +101,13 @@ class SciChainPipeline:
         text: str,
         chain: List[str],
         record_hops: bool = True,
+        status_callback: Optional[Callable[[str], None]] = None,
+        skip_prepare: bool = False,
     ) -> SegmentResult:
         hop_pairs = self._validate_hops(chain)
+        if not skip_prepare:
+            self.translator.prepare_chain(hop_pairs, status_callback=status_callback)
+
         use_html = bool(self.translator.supports_html_tags)
         mask_res = self.masker.mask(text, use_html_tags=use_html)
 
@@ -112,6 +117,10 @@ class SciChainPipeline:
         flagged = False
 
         for idx, (src_lang, tgt_lang) in enumerate(hop_pairs, start=1):
+            if status_callback:
+                status_callback(
+                    f"Hop {idx}/{len(hop_pairs)} ({src_lang.upper()} → {tgt_lang.upper()})..."
+                )
             payload = (
                 self.masker.wrap_html_tokens(current_text) if use_html else current_text
             )
@@ -172,14 +181,28 @@ class SciChainPipeline:
         text: str,
         chain: List[str],
         record_hops: bool = False,
+        status_callback: Optional[Callable[[str], None]] = None,
+        skip_prepare: bool = False,
     ) -> SegmentResult:
         """Translate a single row/paragraph, chunking automatically if it exceeds max_chunk_chars."""
         if len(text) <= self.max_chunk_chars:
-            return self.translate_segment(text, chain=chain, record_hops=record_hops)
+            return self.translate_segment(
+                text,
+                chain=chain,
+                record_hops=record_hops,
+                status_callback=status_callback,
+                skip_prepare=skip_prepare,
+            )
 
         chunks = chunk_document(text, max_chars=self.max_chunk_chars)
         seg_results = [
-            self.translate_segment(c.text, chain=chain, record_hops=record_hops)
+            self.translate_segment(
+                c.text,
+                chain=chain,
+                record_hops=record_hops,
+                status_callback=status_callback,
+                skip_prepare=skip_prepare,
+            )
             for c in chunks
         ]
         final_text = reassemble_chunks(chunks, [r.final_text for r in seg_results])
@@ -208,20 +231,35 @@ class SciChainPipeline:
         chain: List[str],
         record_hops: bool = True,
         progress_callback: Optional[Callable[[int, int], None]] = None,
+        status_callback: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         validated = validate_language_chain(
             chain,
             backend_supported=self.translator.supported_languages,
             backend_name=self.translator.name,
         )
+        hop_pairs = self._validate_hops(validated)
+        self.translator.prepare_chain(hop_pairs, status_callback=status_callback)
+
         chunks = chunk_document(text, max_chars=self.max_chunk_chars)
         results: List[SegmentResult] = []
+        total_chunks = len(chunks)
 
         for idx, chunk in enumerate(chunks, start=1):
-            res = self.translate_segment(chunk.text, chain=validated, record_hops=record_hops)
+            def _chunk_status(msg: str, _idx: int = idx) -> None:
+                if status_callback:
+                    status_callback(f"Chunk {_idx}/{total_chunks} — {msg}")
+
+            res = self.translate_segment(
+                chunk.text,
+                chain=validated,
+                record_hops=record_hops,
+                status_callback=_chunk_status if status_callback else None,
+                skip_prepare=True,
+            )
             results.append(res)
             if progress_callback:
-                progress_callback(idx, len(chunks))
+                progress_callback(idx, total_chunks)
 
         final_text = reassemble_chunks(chunks, [r.final_text for r in results])
         total_entities = sum(len(r.entities) for r in results)
@@ -258,6 +296,102 @@ class SciChainPipeline:
             },
         }
 
+    def _translate_native_minibatch(
+        self,
+        indices: List[int],
+        rows: List[str],
+        hop_pairs: List[tuple],
+        record_hops: bool,
+        status_callback: Optional[Callable[[str], None]],
+        completed_so_far: int,
+        total_rows: int,
+    ) -> List[SegmentResult]:
+        """Translate a mini-batch of short rows in lockstep across hops using translator.translate_batch."""
+        use_html = bool(self.translator.supports_html_tags)
+        source_texts = [str(rows[i]) for i in indices]
+        mask_results = [self.masker.mask(txt, use_html_tags=use_html) for txt in source_texts]
+
+        current_texts = [mr.masked_text for mr in mask_results]
+        hop_traces_per_row: List[List[HopTrace]] = [[] for _ in indices]
+        warnings_per_row: List[List[str]] = [[] for _ in indices]
+        flagged_per_row: List[bool] = [False for _ in indices]
+
+        batch_start_num = completed_so_far + 1
+        batch_end_num = min(completed_so_far + len(indices), total_rows)
+
+        for hop_idx, (src_lang, tgt_lang) in enumerate(hop_pairs, start=1):
+            if status_callback:
+                status_callback(
+                    f"Rows {batch_start_num}–{batch_end_num}/{total_rows} — "
+                    f"Hop {hop_idx}/{len(hop_pairs)} ({src_lang.upper()} → {tgt_lang.upper()})..."
+                )
+            payloads = [
+                self.masker.wrap_html_tokens(t) if use_html else t for t in current_texts
+            ]
+            translated_list = self.translator.translate_batch(payloads, src_lang, tgt_lang)
+
+            for j in range(len(indices)):
+                val_report = self.validator.validate(
+                    translated_list[j], mask_results[j].mapping
+                )
+                if not val_report.is_valid and self.retry_failed_hop:
+                    retry_translated = self.translator.translate(
+                        payloads[j], src_lang, tgt_lang
+                    )
+                    retry_report = self.validator.validate(
+                        retry_translated, mask_results[j].mapping
+                    )
+                    if retry_report.is_valid:
+                        val_report = retry_report
+
+                if not val_report.is_valid:
+                    flagged_per_row[j] = True
+                    warnings_per_row[j].append(
+                        f"Hop {hop_idx} ({src_lang}->{tgt_lang}) parity issue: "
+                        f"missing={val_report.missing_tokens}, "
+                        f"extra={val_report.extra_tokens}, "
+                        f"duplicates={val_report.duplicate_tokens}"
+                    )
+
+                current_texts[j] = val_report.repaired_text
+                if record_hops:
+                    hop_traces_per_row[j].append(
+                        HopTrace(
+                            hop_index=hop_idx,
+                            source_lang=src_lang,
+                            target_lang=tgt_lang,
+                            masked_output=current_texts[j],
+                            validation=val_report,
+                        )
+                    )
+
+        segment_results: List[SegmentResult] = []
+        for j, src_text in enumerate(source_texts):
+            final_text = self.masker.unmask(current_texts[j], mask_results[j].mapping)
+            sem_qa: Optional[SemanticQAReport] = None
+            if self.enable_semantic_qa:
+                sem_qa = self.validator.check_semantic_qa(
+                    src_text,
+                    final_text,
+                    min_similarity=self.min_similarity,
+                )
+                if sem_qa.negation_mismatch or sem_qa.low_similarity_flag:
+                    warnings_per_row[j].extend(sem_qa.notes)
+
+            segment_results.append(
+                SegmentResult(
+                    source_text=src_text,
+                    final_text=final_text,
+                    masked_input=mask_results[j].masked_text,
+                    entities=mask_results[j].entities,
+                    hops=hop_traces_per_row[j],
+                    flagged=flagged_per_row[j],
+                    warnings=warnings_per_row[j],
+                    semantic_qa=sem_qa,
+                )
+            )
+        return segment_results
+
     def translate_batch(
         self,
         rows: List[str],
@@ -267,6 +401,7 @@ class SciChainPipeline:
         record_hops: bool = False,
         max_workers: Optional[int] = None,
         commit_every: int = 25,
+        status_callback: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         validated = validate_language_chain(
             chain,
@@ -276,6 +411,8 @@ class SciChainPipeline:
         hop_pairs = self._validate_hops(validated)
         chain_key = ">".join(validated)
         workers = max(1, max_workers if max_workers is not None else self.translator.max_concurrency)
+
+        self.translator.prepare_chain(hop_pairs, status_callback=status_callback)
 
         store = CheckpointStore(checkpoint_db, commit_every=commit_every) if checkpoint_db else None
         total = len(rows)
@@ -334,12 +471,14 @@ class SciChainPipeline:
                 else:
                     pending_indices.append(idx)
 
-            def _process_one(idx: int):
+            def _process_one(idx: int, item_status_cb: Optional[Callable[[str], None]] = None):
                 row_text = str(rows[idx])
                 res = self._translate_potentially_long_text(
                     row_text,
                     chain=validated,
                     record_hops=record_hops,
+                    status_callback=item_status_cb,
+                    skip_prepare=True,
                 )
                 return idx, row_text, res
 
@@ -398,7 +537,42 @@ class SciChainPipeline:
                 if progress_callback:
                     progress_callback(completed, total)
 
-            if workers > 1 and len(pending_indices) > 1:
+            if self.translator.uses_native_batch and pending_indices:
+                short_indices = [
+                    i for i in pending_indices if len(str(rows[i])) <= self.max_chunk_chars
+                ]
+                long_indices = [
+                    i for i in pending_indices if len(str(rows[i])) > self.max_chunk_chars
+                ]
+
+                for start in range(0, len(short_indices), 25):
+                    mb = short_indices[start : start + 25]
+                    seg_results = self._translate_native_minibatch(
+                        mb,
+                        rows=rows,
+                        hop_pairs=hop_pairs,
+                        record_hops=record_hops,
+                        status_callback=status_callback,
+                        completed_so_far=completed,
+                        total_rows=total,
+                    )
+                    for idx_item, seg_res in zip(mb, seg_results):
+                        _record_result(idx_item, str(rows[idx_item]), seg_res)
+
+                for idx_item in long_indices:
+                    def _long_cb(msg: str, _c: int = completed + 1) -> None:
+                        if status_callback:
+                            status_callback(f"Item {_c}/{total} — {msg}")
+
+                    idx_out, row_text, res = _process_one(
+                        idx_item, item_status_cb=_long_cb if status_callback else None
+                    )
+                    _record_result(idx_out, row_text, res)
+            elif workers > 1 and len(pending_indices) > 1:
+                if status_callback:
+                    status_callback(
+                        f"Translating {len(pending_indices)} items across {workers} workers..."
+                    )
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     futures = [executor.submit(_process_one, idx) for idx in pending_indices]
                     for fut in as_completed(futures):
@@ -406,7 +580,13 @@ class SciChainPipeline:
                         _record_result(idx, row_text, res)
             else:
                 for idx in pending_indices:
-                    idx_out, row_text, res = _process_one(idx)
+                    def _item_cb(msg: str, _c: int = completed + 1) -> None:
+                        if status_callback:
+                            status_callback(f"Item {_c}/{total} — {msg}")
+
+                    idx_out, row_text, res = _process_one(
+                        idx, item_status_cb=_item_cb if status_callback else None
+                    )
                     _record_result(idx_out, row_text, res)
 
             if store:

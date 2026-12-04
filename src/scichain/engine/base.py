@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 
 @dataclass
@@ -17,8 +17,17 @@ class BaseTranslator(ABC):
     name: str = "base"
     is_offline: bool = False
     supports_html_tags: bool = False
+    uses_native_batch: bool = False
     max_concurrency: int = 1
     supported_languages: Optional[Set[str]] = None
+
+    def prepare_chain(
+        self,
+        hop_pairs: List[Tuple[str, str]],
+        status_callback: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Optional pre-flight hook (e.g., downloading/warming offline models with live status)."""
+        return None
 
     @abstractmethod
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:

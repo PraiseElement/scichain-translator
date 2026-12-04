@@ -2,6 +2,7 @@
 
 import difflib
 import html
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ st.set_page_config(
 st.title("🧬 SciChain Translator")
 st.caption("Hybrid Offline/Online Multi-Hop Scientific Back-Translation (1 to 5 Intermediate Languages)")
 
+
 def _get_secret(key: str, default: str = "") -> str:
     """Read a secret from Streamlit Cloud secrets.toml first, then environment variables."""
     try:
@@ -75,6 +77,26 @@ def get_cached_masker(
         dnt_file=Path(dnt_file_str) if dnt_file_str else None,
         use_scispacy=use_scispacy,
     )
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_argos_translator() -> ArgosTranslator:
+    return ArgosTranslator(auto_install=True)
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_nllb_translator(model_dir: str) -> NLLBOfflineTranslator:
+    return NLLBOfflineTranslator(model_dir=model_dir or None)
+
+
+def _has_google_cloud_sdk() -> bool:
+    try:
+        return (
+            importlib.util.find_spec("google.cloud.translate_v2") is not None
+            or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
+        )
+    except Exception:
+        return bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
 
 
 def render_word_diff_html(source: str, target: str) -> str:
@@ -116,12 +138,18 @@ with st.sidebar:
     backend_options = [
         "Online — DeepL API (High Authenticity + HTML Lock)",
         "Online — Google Translate (Throttled Web)",
-        "Online — Google Cloud Translate (Official API)",
+    ]
+    if _has_google_cloud_sdk():
+        backend_options.append("Online — Google Cloud Translate (Official API)")
+    backend_options.extend([
         "Offline — Argos Translate (Local)",
         "Offline — Meta NLLB-200 (Direct CTranslate2)",
         "Dry-Run — Mock Engine (Instant Test)",
-    ]
-    default_backend_idx = 0 if deepl_env_key else 3
+    ])
+
+    default_backend_idx = (
+        0 if deepl_env_key else backend_options.index("Offline — Argos Translate (Local)")
+    )
     backend_choice = st.radio(
         "Select Backend Mode",
         options=backend_options,
@@ -129,7 +157,7 @@ with st.sidebar:
     )
 
     deepl_key = deepl_env_key
-    google_delay = 0.35
+    google_delay = 0.6
     nllb_model_dir = ""
     if "DeepL" in backend_choice:
         if deepl_env_key:
@@ -138,7 +166,7 @@ with st.sidebar:
         if user_deepl_key.strip():
             deepl_key = user_deepl_key.strip()
     elif "Google Translate" in backend_choice:
-        google_delay = st.slider("Throttle delay (sec/request)", 0.1, 2.0, 0.35, 0.05)
+        google_delay = st.slider("Throttle delay (sec/request)", 0.2, 3.0, 0.6, 0.1)
     elif "NLLB-200" in backend_choice:
         nllb_model_dir = st.text_input(
             "NLLB-200 CTranslate2 Model Directory",
@@ -191,9 +219,9 @@ else:
 
 def make_translator():
     if "Argos" in backend_choice:
-        return ArgosTranslator(auto_install=True)
+        return get_cached_argos_translator()
     if "NLLB-200" in backend_choice:
-        return NLLBOfflineTranslator(model_dir=nllb_model_dir or None)
+        return get_cached_nllb_translator(nllb_model_dir)
     if "Google Cloud" in backend_choice:
         return GoogleOnlineTranslator(delay_seconds=0.1, use_official_api=True)
     if "Google Translate" in backend_choice:
@@ -220,7 +248,6 @@ with tab_text:
     input_text = st.text_area("Enter English Scientific Text", value=SAMPLE_TEXT, height=180)
     show_hops = st.checkbox("Record & display intermediate language hops", value=True)
 
-    # Preview character volume
     est_chars = len(input_text) * (len(selected_chain) + 1)
     st.caption(
         f"Estimated translation volume: **{len(input_text):,} chars × {len(selected_chain) + 1} hops "
@@ -231,54 +258,73 @@ with tab_text:
         try:
             translator = make_translator()
             pipeline = SciChainPipeline(translator=translator, masker=masker)
-            progress_bar = st.progress(0.0, text="Running translation chain...")
+            status_box = st.empty()
+            progress_bar = st.progress(0.0, text="Preparing translation chain...")
 
             def _cb(done, total):
-                progress_bar.progress(done / total, text=f"Processed chunk {done}/{total}")
+                progress_bar.progress(
+                    min(1.0, done / max(1, total)),
+                    text=f"Processed chunk {done}/{total}",
+                )
+
+            def _status_cb(msg: str):
+                status_box.info(msg)
 
             result = pipeline.translate_document(
                 input_text,
                 chain=selected_chain,
                 record_hops=show_hops,
                 progress_callback=_cb,
+                status_callback=_status_cb,
             )
             progress_bar.empty()
+            status_box.empty()
 
-            col1, col2 = st.columns(2)
-            with col1:
-                st.subheader("Original English")
-                st.write(input_text)
-            with col2:
-                st.subheader("Back-Translated English")
-                st.write(result["final_text"])
-
-            with st.expander("QA Diff Viewer (Original vs. Back-Translated)", expanded=True):
-                st.markdown(
-                    render_word_diff_html(input_text, result["final_text"]),
-                    unsafe_allow_html=True,
-                )
-
-            st.subheader("QA Summary")
-            st.json(result["qa_summary"])
-            st.download_button(
-                "Download QA Audit Report (JSON)",
-                data=json.dumps(result["qa_summary"], indent=2).encode("utf-8"),
-                file_name="scichain_qa_report.json",
-                mime="application/json",
-            )
-
-            if show_hops and result["segments"]:
-                with st.expander("View Hop-by-Hop Trace"):
-                    for seg_i, seg in enumerate(result["segments"], start=1):
-                        st.markdown(f"**Chunk {seg_i} Masked Input:** `{seg.masked_input}`")
-                        for h in seg.hops:
-                            badge = "✅" if h.validation.is_valid else "⚠️"
-                            st.markdown(
-                                f"{badge} **Hop {h.hop_index} ({h.source_lang.upper()} → {h.target_lang.upper()}):** "
-                                f"{h.masked_output}"
-                            )
+            st.session_state["last_single_result"] = {
+                "source_text": input_text,
+                "result": result,
+                "show_hops": show_hops,
+            }
         except Exception as exc:
             st.error(f"Error: {exc}")
+
+    single_state = st.session_state.get("last_single_result")
+    if single_state:
+        result = single_state["result"]
+        orig_text = single_state["source_text"]
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("Original English")
+            st.write(orig_text)
+        with col2:
+            st.subheader("Back-Translated English")
+            st.write(result["final_text"])
+
+        with st.expander("QA Diff Viewer (Original vs. Back-Translated)", expanded=True):
+            st.markdown(
+                render_word_diff_html(orig_text, result["final_text"]),
+                unsafe_allow_html=True,
+            )
+
+        st.subheader("QA Summary")
+        st.json(result["qa_summary"])
+        st.download_button(
+            "Download QA Audit Report (JSON)",
+            data=json.dumps(result["qa_summary"], indent=2).encode("utf-8"),
+            file_name="scichain_qa_report.json",
+            mime="application/json",
+        )
+
+        if single_state["show_hops"] and result["segments"]:
+            with st.expander("View Hop-by-Hop Trace"):
+                for seg_i, seg in enumerate(result["segments"], start=1):
+                    st.markdown(f"**Chunk {seg_i} Masked Input:** `{seg.masked_input}`")
+                    for h in seg.hops:
+                        badge = "✅" if h.validation.is_valid else "⚠️"
+                        st.markdown(
+                            f"{badge} **Hop {h.hop_index} ({h.source_lang.upper()} → {h.target_lang.upper()}):** "
+                            f"{h.masked_output}"
+                        )
 
 with tab_preview:
     preview_input = st.text_area(
@@ -345,7 +391,8 @@ with tab_batch:
 
     if uploaded is not None:
         ext = Path(uploaded.name).suffix.lower()
-        default_ckpt = str(DEFAULT_CHECKPOINT_DIR / f"{Path(uploaded.name).stem}.db")
+        stem = Path(uploaded.name).stem
+        default_ckpt = str(DEFAULT_CHECKPOINT_DIR / f"{stem}.db")
         checkpoint_path_str = st.text_input(
             "Persistent SQLite Checkpoint Path (enables crash recovery & Online → Offline resume)",
             value=default_ckpt,
@@ -370,10 +417,14 @@ with tab_batch:
                 try:
                     translator = make_translator()
                     pipeline = SciChainPipeline(translator=translator, masker=masker)
+                    status_box = st.empty()
                     progress_bar = st.progress(0.0, text="Starting batch run...")
 
                     def _batch_cb(done, total):
-                        progress_bar.progress(done / total, text=f"Row {done}/{total}")
+                        progress_bar.progress(
+                            min(1.0, done / max(1, total)),
+                            text=f"Row {done}/{total}",
+                        )
 
                     res = pipeline.translate_batch(
                         rows_preview,
@@ -381,9 +432,11 @@ with tab_batch:
                         checkpoint_db=ckpt_path,
                         progress_callback=_batch_cb,
                         record_hops=include_hops,
+                        status_callback=lambda msg: status_box.info(msg),
                     )
 
                     progress_bar.empty()
+                    status_box.empty()
                     if include_hops and "hop_columns" in res:
                         for col_name, col_vals in res["hop_columns"].items():
                             df[col_name] = col_vals
@@ -393,32 +446,16 @@ with tab_batch:
                     df["scichain_flagged"] = [i in flagged_set for i in range(len(rows_preview))]
                     df["scichain_negation_drift"] = [i in neg_set for i in range(len(rows_preview))]
 
-                    st.success("Bulk translation complete!")
-                    st.json(res["qa_summary"])
-                    st.dataframe(df.head(20), use_container_width=True)
-
-                    dl_col1, dl_col2, dl_col3 = st.columns(3)
-                    with dl_col1:
-                        st.download_button(
-                            "Download Translated CSV",
-                            data=df.to_csv(index=False).encode("utf-8"),
-                            file_name=f"scichain_{Path(uploaded.name).stem}.csv",
-                            mime="text/csv",
-                        )
-                    with dl_col2:
-                        st.download_button(
-                            "Download Translated XLSX",
-                            data=dataframe_to_excel_bytes(df),
-                            file_name=f"scichain_{Path(uploaded.name).stem}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        )
-                    with dl_col3:
-                        st.download_button(
-                            "Download QA Report (JSON)",
-                            data=json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
-                            file_name=f"scichain_{Path(uploaded.name).stem}_qa.json",
-                            mime="application/json",
-                        )
+                    st.session_state["last_batch_output"] = {
+                        "filename": uploaded.name,
+                        "kind": "tabular",
+                        "qa_summary": res["qa_summary"],
+                        "preview_df": df.head(20),
+                        "csv_bytes": df.to_csv(index=False).encode("utf-8"),
+                        "xlsx_bytes": dataframe_to_excel_bytes(df),
+                        "qa_bytes": json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
+                        "stem": stem,
+                    }
                 except Exception as exc:
                     st.error(
                         f"Batch interrupted: {exc}. "
@@ -432,41 +469,74 @@ with tab_batch:
                 try:
                     translator = make_translator()
                     pipeline = SciChainPipeline(translator=translator, masker=masker)
-                    res = pipeline.translate_document(raw_text, chain=selected_chain, record_hops=False)
-                    st.success("TXT translation complete!")
-                    st.json(res["qa_summary"])
-                    st.download_button(
-                        "Download Translated TXT",
-                        data=res["final_text"].encode("utf-8"),
-                        file_name=f"scichain_{uploaded.name}",
-                        mime="text/plain",
+                    status_box = st.empty()
+                    progress_bar = st.progress(0.0, text="Preparing TXT translation...")
+
+                    def _txt_cb(done, total):
+                        progress_bar.progress(
+                            min(1.0, done / max(1, total)),
+                            text=f"Chunk {done}/{total}",
+                        )
+
+                    res = pipeline.translate_document(
+                        raw_text,
+                        chain=selected_chain,
+                        record_hops=False,
+                        progress_callback=_txt_cb,
+                        status_callback=lambda msg: status_box.info(msg),
                     )
+                    progress_bar.empty()
+                    status_box.empty()
+                    st.session_state["last_batch_output"] = {
+                        "filename": uploaded.name,
+                        "kind": "txt",
+                        "qa_summary": res["qa_summary"],
+                        "txt_bytes": res["final_text"].encode("utf-8"),
+                        "qa_bytes": json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
+                        "stem": stem,
+                    }
                 except Exception as exc:
                     st.error(f"TXT error: {exc}")
 
         elif ext == ".docx":
             raw_bytes = uploaded.read()
-            st.write(f"Loaded DOCX file (**{len(raw_bytes):,} bytes**; preserves paragraph styles, italics, subscripts & tables).")
+            st.write(
+                f"Loaded DOCX file (**{len(raw_bytes):,} bytes**; preserves paragraph styles, "
+                "italics, subscripts & tables)."
+            )
             if st.button("Translate DOCX File", type="primary"):
                 try:
                     translator = make_translator()
                     pipeline = SciChainPipeline(translator=translator, masker=masker)
+                    status_box = st.empty()
+                    progress_bar = st.progress(0.0, text="Preparing DOCX translation...")
+
+                    def _docx_cb(done, total):
+                        progress_bar.progress(
+                            min(1.0, done / max(1, total)),
+                            text=f"Paragraph {done}/{total}",
+                        )
+
                     out_bytes, res = translate_docx_in_place(
                         raw_bytes,
                         translate_texts_fn=lambda texts: pipeline.translate_batch(
                             texts,
                             chain=selected_chain,
                             checkpoint_db=ckpt_path,
+                            progress_callback=_docx_cb,
+                            status_callback=lambda msg: status_box.info(msg),
                         ),
                     )
-                    st.success("DOCX translation complete!")
-                    st.json(res["qa_summary"])
-                    st.download_button(
-                        "Download Translated DOCX",
-                        data=out_bytes,
-                        file_name=f"scichain_{uploaded.name}",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    )
+                    progress_bar.empty()
+                    status_box.empty()
+                    st.session_state["last_batch_output"] = {
+                        "filename": uploaded.name,
+                        "kind": "docx",
+                        "qa_summary": res["qa_summary"],
+                        "docx_bytes": out_bytes,
+                        "qa_bytes": json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
+                        "stem": stem,
+                    }
                 except Exception as exc:
                     st.error(f"DOCX error: {exc}")
 
@@ -490,46 +560,122 @@ with tab_batch:
                 elif st.button("Translate PDF File", type="primary"):
                     translator = make_translator()
                     pipeline = SciChainPipeline(translator=translator, masker=masker)
+                    status_box = st.empty()
                     progress_bar = st.progress(0.0, text="Translating PDF pages...")
 
                     def _pdf_cb(done, total):
-                        progress_bar.progress(done / total, text=f"Page {done}/{total}")
+                        progress_bar.progress(
+                            min(1.0, done / max(1, total)),
+                            text=f"Page {done}/{total}",
+                        )
 
                     res = pipeline.translate_batch(
                         pages,
                         chain=selected_chain,
                         checkpoint_db=ckpt_path,
                         progress_callback=_pdf_cb,
+                        status_callback=lambda msg: status_box.info(msg),
                     )
                     progress_bar.empty()
-                    st.success("PDF translation complete!")
-                    st.json(res["qa_summary"])
+                    status_box.empty()
 
                     joined_txt = "\n\n".join(p for p in res["outputs"] if p and p.strip())
                     docx_bytes = write_docx_from_pages(res["outputs"])
-                    stem = Path(uploaded.name).stem
-
-                    pcol1, pcol2, pcol3 = st.columns(3)
-                    with pcol1:
-                        st.download_button(
-                            "Download Translated TXT",
-                            data=joined_txt.encode("utf-8"),
-                            file_name=f"scichain_{stem}.txt",
-                            mime="text/plain",
-                        )
-                    with pcol2:
-                        st.download_button(
-                            "Download Translated DOCX",
-                            data=docx_bytes,
-                            file_name=f"scichain_{stem}.docx",
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        )
-                    with pcol3:
-                        st.download_button(
-                            "Download QA Report (JSON)",
-                            data=json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
-                            file_name=f"scichain_{stem}_qa.json",
-                            mime="application/json",
-                        )
+                    st.session_state["last_batch_output"] = {
+                        "filename": uploaded.name,
+                        "kind": "pdf",
+                        "qa_summary": res["qa_summary"],
+                        "txt_bytes": joined_txt.encode("utf-8"),
+                        "docx_bytes": docx_bytes,
+                        "qa_bytes": json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
+                        "stem": stem,
+                    }
             except Exception as exc:
                 st.error(f"PDF error: {exc}")
+
+        batch_state = st.session_state.get("last_batch_output")
+        if batch_state and batch_state.get("filename") == uploaded.name:
+            st.success("Translation complete!")
+            st.json(batch_state["qa_summary"])
+            b_stem = batch_state["stem"]
+            kind = batch_state["kind"]
+
+            if kind == "tabular":
+                st.dataframe(batch_state["preview_df"], use_container_width=True)
+                dl_col1, dl_col2, dl_col3 = st.columns(3)
+                with dl_col1:
+                    st.download_button(
+                        "Download Translated CSV",
+                        data=batch_state["csv_bytes"],
+                        file_name=f"scichain_{b_stem}.csv",
+                        mime="text/csv",
+                    )
+                with dl_col2:
+                    st.download_button(
+                        "Download Translated XLSX",
+                        data=batch_state["xlsx_bytes"],
+                        file_name=f"scichain_{b_stem}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                with dl_col3:
+                    st.download_button(
+                        "Download QA Report (JSON)",
+                        data=batch_state["qa_bytes"],
+                        file_name=f"scichain_{b_stem}_qa.json",
+                        mime="application/json",
+                    )
+            elif kind == "txt":
+                dl_col1, dl_col2 = st.columns(2)
+                with dl_col1:
+                    st.download_button(
+                        "Download Translated TXT",
+                        data=batch_state["txt_bytes"],
+                        file_name=f"scichain_{uploaded.name}",
+                        mime="text/plain",
+                    )
+                with dl_col2:
+                    st.download_button(
+                        "Download QA Report (JSON)",
+                        data=batch_state["qa_bytes"],
+                        file_name=f"scichain_{b_stem}_qa.json",
+                        mime="application/json",
+                    )
+            elif kind == "docx":
+                dl_col1, dl_col2 = st.columns(2)
+                with dl_col1:
+                    st.download_button(
+                        "Download Translated DOCX",
+                        data=batch_state["docx_bytes"],
+                        file_name=f"scichain_{uploaded.name}",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                with dl_col2:
+                    st.download_button(
+                        "Download QA Report (JSON)",
+                        data=batch_state["qa_bytes"],
+                        file_name=f"scichain_{b_stem}_qa.json",
+                        mime="application/json",
+                    )
+            elif kind == "pdf":
+                pcol1, pcol2, pcol3 = st.columns(3)
+                with pcol1:
+                    st.download_button(
+                        "Download Translated TXT",
+                        data=batch_state["txt_bytes"],
+                        file_name=f"scichain_{b_stem}.txt",
+                        mime="text/plain",
+                    )
+                with pcol2:
+                    st.download_button(
+                        "Download Translated DOCX",
+                        data=batch_state["docx_bytes"],
+                        file_name=f"scichain_{b_stem}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                with pcol3:
+                    st.download_button(
+                        "Download QA Report (JSON)",
+                        data=batch_state["qa_bytes"],
+                        file_name=f"scichain_{b_stem}_qa.json",
+                        mime="application/json",
+                    )

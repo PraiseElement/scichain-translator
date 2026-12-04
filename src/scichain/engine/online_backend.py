@@ -2,8 +2,56 @@
 
 import threading
 import time
-from typing import Optional
+from typing import List, Optional
+import requests
 from scichain.engine.base import BaseTranslator
+
+
+class _DeepLRestFallback:
+    """Lightweight DeepL REST client used only if the deepl package is unavailable."""
+
+    def __init__(self, auth_key: str):
+        self.auth_key = auth_key
+        self.base_url = (
+            "https://api-free.deepl.com/v2/translate"
+            if auth_key.endswith(":fx")
+            else "https://api.deepl.com/v2/translate"
+        )
+
+    def translate_text(
+        self,
+        text,
+        source_lang: Optional[str] = None,
+        target_lang: str = "EN-US",
+        tag_handling: Optional[str] = None,
+    ):
+        is_batch = isinstance(text, list)
+        texts = text if is_batch else [text]
+        payload = {
+            "text": texts,
+            "target_lang": target_lang,
+        }
+        if source_lang:
+            payload["source_lang"] = source_lang
+        if tag_handling:
+            payload["tag_handling"] = tag_handling
+
+        resp = requests.post(
+            self.base_url,
+            headers={
+                "Authorization": f"DeepL-Auth-Key {self.auth_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"DeepL Authorization failed ({resp.status_code}): {resp.text}")
+        if resp.status_code == 456:
+            raise RuntimeError("DeepL QuotaExceeded: monthly character limit reached.")
+        resp.raise_for_status()
+        translations = [item["text"] for item in resp.json()["translations"]]
+        return translations if is_batch else translations[0]
 
 
 class GoogleOnlineTranslator(BaseTranslator):
@@ -11,7 +59,6 @@ class GoogleOnlineTranslator(BaseTranslator):
 
     name = "google-online"
     is_offline = False
-    max_concurrency = 4
     supported_languages = {
         "en", "fr", "de", "es", "it", "pt", "nl", "pl",
         "ru", "ar", "zh", "ja", "ko", "tr", "sv", "hi",
@@ -19,7 +66,7 @@ class GoogleOnlineTranslator(BaseTranslator):
 
     def __init__(
         self,
-        delay_seconds: float = 0.35,
+        delay_seconds: float = 0.6,
         max_retries: int = 3,
         use_official_api: bool = False,
         project_id: Optional[str] = None,
@@ -29,6 +76,7 @@ class GoogleOnlineTranslator(BaseTranslator):
         self.use_official_api = use_official_api
         self.project_id = project_id
         self.supports_html_tags = bool(use_official_api)
+        self.max_concurrency = 4 if use_official_api else 1
         self._last_call = 0.0
         self._lock = threading.Lock()
         self._cloud_client = None
@@ -45,7 +93,7 @@ class GoogleOnlineTranslator(BaseTranslator):
         try:
             from google.cloud import translate_v2 as translate_v2  # type: ignore
         except ImportError as exc:
-            raise RuntimeError(
+            raise ImportError(
                 "google-cloud-translate is not installed. Run: pip install google-cloud-translate"
             ) from exc
 
@@ -61,10 +109,27 @@ class GoogleOnlineTranslator(BaseTranslator):
 
     def _translate_web(self, text: str, src: str, tgt: str) -> str:
         try:
+            resp = requests.post(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": src, "tl": tgt, "dt": "t"},
+                data={"q": text},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                translated = "".join(seg[0] for seg in data[0] if seg and seg[0])
+                if translated:
+                    return translated
+        except Exception:
+            pass
+
+        try:
             from deep_translator import GoogleTranslator  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                "deep-translator is not installed. Run: pip install deep-translator"
+                "Google web translation failed and deep-translator is not installed."
             ) from exc
 
         result = GoogleTranslator(source=src, target=tgt).translate(text)
@@ -73,7 +138,10 @@ class GoogleOnlineTranslator(BaseTranslator):
         return result
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
-        # deep-translator expects 'zh-CN' for Simplified Chinese
+        if not text or not text.strip():
+            return text
+
+        # Google web & gtx expect 'zh-CN' for Simplified Chinese
         src = "zh-CN" if source_lang == "zh" else source_lang
         tgt = "zh-CN" if target_lang == "zh" else target_lang
 
@@ -84,9 +152,12 @@ class GoogleOnlineTranslator(BaseTranslator):
                 if self.use_official_api:
                     return self._translate_official_cloud(text, src, tgt)
                 return self._translate_web(text, src, tgt)
+            except ImportError as err:
+                raise RuntimeError(str(err)) from err
             except Exception as err:
                 last_err = err
-                time.sleep(1.5 * (2 ** attempt))
+                if attempt < self.max_retries - 1:
+                    time.sleep(2.0 * (2 ** attempt))
 
         raise RuntimeError(
             f"Google translation failed after {self.max_retries} attempts: {last_err}"
@@ -94,12 +165,13 @@ class GoogleOnlineTranslator(BaseTranslator):
 
 
 class DeepLOnlineTranslator(BaseTranslator):
-    """Official DeepL API backend with native HTML tag protection (ignore_tags / translate='no')."""
+    """Official DeepL API backend with native HTML tag protection and batch translation."""
 
     name = "deepl-online"
     is_offline = False
     supports_html_tags = True
-    max_concurrency = 4
+    uses_native_batch = True
+    max_concurrency = 2
     # DeepL supports ~30+ languages (excludes Hindi 'hi')
     supported_languages = {
         "en", "fr", "de", "es", "it", "pt", "nl", "pl",
@@ -126,29 +198,99 @@ class DeepLOnlineTranslator(BaseTranslator):
             if self._client is None:
                 try:
                     import deepl  # type: ignore
-                except ImportError as exc:
-                    raise RuntimeError("deepl is not installed. Run: pip install deepl") from exc
-                self._client = deepl.Translator(self.api_key)
+
+                    client_cls = getattr(deepl, "DeepLClient", None)
+                    if client_cls is not None:
+                        self._client = client_cls(auth_key=self.api_key)
+                    else:
+                        translator_cls = getattr(deepl, "Translator", None)
+                        if translator_cls is not None:
+                            self._client = translator_cls(self.api_key)
+                        else:
+                            self._client = _DeepLRestFallback(auth_key=self.api_key)
+                except ImportError:
+                    self._client = _DeepLRestFallback(auth_key=self.api_key)
             return self._client
 
-    def translate(self, text: str, source_lang: str, target_lang: str) -> str:
-        client = self._get_client()
+    @staticmethod
+    def _is_non_retryable(err: Exception) -> bool:
+        if isinstance(err, (ImportError, ValueError)):
+            return True
+        name = type(err).__name__
+        msg = str(err)
+        return (
+            "Authorization" in name
+            or "QuotaExceeded" in name
+            or "Authorization" in msg
+            or "QuotaExceeded" in msg
+        )
+
+    def _build_kwargs(self, source_lang: str, target_lang: str) -> dict:
         src = source_lang.upper()
         tgt = self.TARGET_MAP.get(target_lang.lower(), target_lang.upper())
-
         kwargs = {"source_lang": src, "target_lang": tgt}
         if self.supports_html_tags:
             kwargs["tag_handling"] = "html"
+        return kwargs
+
+    def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        if not text or not text.strip():
+            return text
+        client = self._get_client()
+        kwargs = self._build_kwargs(source_lang, target_lang)
 
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries):
             try:
                 res = client.translate_text(text, **kwargs)
-                return str(res)
+                return getattr(res, "text", str(res))
             except Exception as err:
+                if self._is_non_retryable(err):
+                    raise RuntimeError(f"DeepL translation error: {err}") from err
                 last_err = err
-                time.sleep(1.5 * (2 ** attempt))
+                if attempt < self.max_retries - 1:
+                    time.sleep(1.5 * (2 ** attempt))
 
         raise RuntimeError(
             f"DeepL translation failed after {self.max_retries} attempts: {last_err}"
         )
+
+    def translate_batch(self, texts: List[str], source_lang: str, target_lang: str) -> List[str]:
+        if not texts:
+            return []
+        non_empty_indices = [i for i, t in enumerate(texts) if t and t.strip()]
+        if not non_empty_indices:
+            return list(texts)
+
+        client = self._get_client()
+        kwargs = self._build_kwargs(source_lang, target_lang)
+        outputs = list(texts)
+
+        for start in range(0, len(non_empty_indices), 50):
+            slice_indices = non_empty_indices[start : start + 50]
+            batch_payload = [texts[i] for i in slice_indices]
+
+            last_err: Optional[Exception] = None
+            results = None
+            for attempt in range(self.max_retries):
+                try:
+                    results = client.translate_text(batch_payload, **kwargs)
+                    break
+                except Exception as err:
+                    if self._is_non_retryable(err):
+                        raise RuntimeError(f"DeepL batch translation error: {err}") from err
+                    last_err = err
+                    if attempt < self.max_retries - 1:
+                        time.sleep(1.5 * (2 ** attempt))
+
+            if results is None:
+                raise RuntimeError(
+                    f"DeepL batch translation failed after {self.max_retries} attempts: {last_err}"
+                )
+
+            if not isinstance(results, list):
+                results = [results]
+            for idx, item in zip(slice_indices, results):
+                outputs[idx] = getattr(item, "text", str(item))
+
+        return outputs
