@@ -1,10 +1,101 @@
 """Online translation backends (Google Translate & DeepL API) with HTML protection and thread-safe retries."""
 
+import re
 import threading
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import requests
+from scichain.chunker import split_sentences
 from scichain.engine.base import BaseTranslator
+
+
+def _split_long_sentence(sentence: str, max_chars: int) -> List[str]:
+    """Split an oversized sentence on whitespace without breaking ZXTERM placeholders."""
+    tokens = re.findall(r"\S+", sentence)
+    if not tokens:
+        return [sentence]
+    pieces: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    for tok in tokens:
+        add_len = len(tok) + (1 if buf else 0)
+        if buf and buf_len + add_len > max_chars:
+            pieces.append(" ".join(buf))
+            buf = [tok]
+            buf_len = len(tok)
+        elif not buf and len(tok) > max_chars:
+            for start in range(0, len(tok), max_chars):
+                pieces.append(tok[start : start + max_chars])
+        else:
+            buf.append(tok)
+            buf_len += add_len
+    if buf:
+        pieces.append(" ".join(buf))
+    return pieces
+
+
+def _split_text_for_web(text: str, max_chars: int) -> List[Tuple[str, str]]:
+    """Split text into <= max_chars pieces while preserving exact newline/space separators."""
+    lines = text.split("\n")
+    raw_items: List[Tuple[str, str]] = []
+
+    buf_lines: List[str] = []
+    buf_len = 0
+
+    def _flush_lines():
+        nonlocal buf_lines, buf_len
+        if buf_lines:
+            raw_items.append(("\n".join(buf_lines), ""))
+            buf_lines = []
+            buf_len = 0
+
+    for idx, line in enumerate(lines):
+        has_newline_after = idx < len(lines) - 1
+        if len(line) <= max_chars:
+            add_len = len(line) + (1 if buf_lines else 0)
+            if buf_lines and buf_len + add_len > max_chars:
+                # Terminate previous buffered block with newline
+                prev_text, _ = ("\n".join(buf_lines), "")
+                raw_items.append((prev_text, "\n"))
+                buf_lines = [line]
+                buf_len = len(line)
+            else:
+                buf_lines.append(line)
+                buf_len += add_len
+            if not has_newline_after:
+                _flush_lines()
+        else:
+            if buf_lines:
+                raw_items.append(("\n".join(buf_lines), "\n"))
+                buf_lines = []
+                buf_len = 0
+
+            sentences = split_sentences(line)
+            sent_pieces: List[str] = []
+            for sent in sentences:
+                if len(sent) <= max_chars:
+                    sent_pieces.append(sent)
+                else:
+                    sent_pieces.extend(_split_long_sentence(sent, max_chars))
+
+            cur_sents: List[str] = []
+            cur_len = 0
+            for sp in sent_pieces:
+                add_s = len(sp) + (1 if cur_sents else 0)
+                if cur_sents and cur_len + add_s > max_chars:
+                    raw_items.append((" ".join(cur_sents), " "))
+                    cur_sents = [sp]
+                    cur_len = len(sp)
+                else:
+                    cur_sents.append(sp)
+                    cur_len += add_s
+            if cur_sents:
+                raw_items.append((" ".join(cur_sents), "\n" if has_newline_after else ""))
+
+    if buf_lines:
+        _flush_lines()
+
+    return raw_items
 
 
 class _DeepLRestFallback:
@@ -55,7 +146,7 @@ class _DeepLRestFallback:
 
 
 class GoogleOnlineTranslator(BaseTranslator):
-    """Online Google Translate adapter (official Google Cloud API or throttled web adapter)."""
+    """Online Google Translate adapter (official Google Cloud API or throttled auto-chunked web adapter)."""
 
     name = "google-online"
     is_offline = False
@@ -70,16 +161,19 @@ class GoogleOnlineTranslator(BaseTranslator):
         max_retries: int = 3,
         use_official_api: bool = False,
         project_id: Optional[str] = None,
+        max_web_chars: int = 1200,
     ):
         self.delay_seconds = delay_seconds
         self.max_retries = max_retries
         self.use_official_api = use_official_api
         self.project_id = project_id
+        self.max_web_chars = max(300, max_web_chars)
         self.supports_html_tags = bool(use_official_api)
         self.max_concurrency = 4 if use_official_api else 1
         self._last_call = 0.0
         self._lock = threading.Lock()
         self._cloud_client = None
+        self._session = requests.Session()
 
     def _throttle(self):
         with self._lock:
@@ -109,7 +203,7 @@ class GoogleOnlineTranslator(BaseTranslator):
 
     def _translate_web(self, text: str, src: str, tgt: str) -> str:
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": src, "tl": tgt, "dt": "t"},
                 data={"q": text},
@@ -137,21 +231,17 @@ class GoogleOnlineTranslator(BaseTranslator):
             raise RuntimeError("Empty response from GoogleTranslator")
         return result
 
-    def translate(self, text: str, source_lang: str, target_lang: str) -> str:
-        if not text or not text.strip():
-            return text
-
-        # Google web & gtx expect 'zh-CN' for Simplified Chinese
-        src = "zh-CN" if source_lang == "zh" else source_lang
-        tgt = "zh-CN" if target_lang == "zh" else target_lang
+    def _translate_single_piece(self, piece: str, src: str, tgt: str) -> str:
+        if not piece or not piece.strip():
+            return piece
 
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries):
             self._throttle()
             try:
                 if self.use_official_api:
-                    return self._translate_official_cloud(text, src, tgt)
-                return self._translate_web(text, src, tgt)
+                    return self._translate_official_cloud(piece, src, tgt)
+                return self._translate_web(piece, src, tgt)
             except ImportError as err:
                 raise RuntimeError(str(err)) from err
             except Exception as err:
@@ -162,6 +252,26 @@ class GoogleOnlineTranslator(BaseTranslator):
         raise RuntimeError(
             f"Google translation failed after {self.max_retries} attempts: {last_err}"
         )
+
+    def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        if not text or not text.strip():
+            return text
+
+        # Google web & gtx expect 'zh-CN' for Simplified Chinese
+        src = "zh-CN" if source_lang == "zh" else source_lang
+        tgt = "zh-CN" if target_lang == "zh" else target_lang
+
+        if self.use_official_api or len(text) <= self.max_web_chars:
+            return self._translate_single_piece(text, src, tgt)
+
+        pieces = _split_text_for_web(text, self.max_web_chars)
+        out_parts: List[str] = []
+        for piece, sep in pieces:
+            translated_piece = (
+                self._translate_single_piece(piece, src, tgt) if piece.strip() else piece
+            )
+            out_parts.append(translated_piece + sep)
+        return "".join(out_parts)
 
 
 class DeepLOnlineTranslator(BaseTranslator):

@@ -16,7 +16,12 @@ DIGIT_TRANSLATION_TABLE = str.maketrans(
 )
 
 FUZZY_TOKEN_RE = re.compile(
-    rf"{PLACEHOLDER_PREFIX}\s*([0-9٠-٩۰-۹०-९０-９]{{1,4}})\s*{PLACEHOLDER_SUFFIX}",
+    r"Z+X+\s*T+E+R+M+\s*([0-9٠-٩۰-۹०-९０-９]{1,4})\s*X+Z+",
+    re.IGNORECASE,
+)
+
+ARABIC_TRANSLIT_TOKEN_RE = re.compile(
+    r"\(?\s*(?:زيكسترم|زكسترم)\s*([0-9٠-٩۰-۹]{1,4})\s*(?:إكس\s*زي|اكس\s*زي|XZ)?\s*\)?",
     re.IGNORECASE,
 )
 
@@ -72,7 +77,8 @@ class PlaceholderValidator:
                 repairs += 1
             return canonical
 
-        normalized = FUZZY_TOKEN_RE.sub(_repl, unwrapped)
+        normalized = ARABIC_TRANSLIT_TOKEN_RE.sub(_repl, unwrapped)
+        normalized = FUZZY_TOKEN_RE.sub(_repl, normalized)
         return normalized, repairs
 
     def validate(self, translated_text: str, expected_mapping: Dict[str, str]) -> ValidationReport:

@@ -15,6 +15,13 @@ def test_validator_repairs_localized_digits_spacing_and_html():
     assert "ZXTERM002XZ" in report.repaired_text
     assert "<span" not in report.repaired_text
 
+    # Also repair doubled characters inside sentinel (e.g. from zh->en CTranslate2 decoding)
+    doubled = validator.validate("Compared to ZXTERRM001XZ and zxtermm 002 xz.", mapping)
+    assert doubled.is_valid is True
+    assert doubled.repairs_made == 2
+    assert "ZXTERM001XZ" in doubled.repaired_text
+    assert "ZXTERM002XZ" in doubled.repaired_text
+
 
 def test_validator_flags_missing_and_duplicate_tokens():
     validator = PlaceholderValidator()

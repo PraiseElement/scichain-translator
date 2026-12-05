@@ -17,14 +17,15 @@ from scichain.engine import (
     NLLBOfflineTranslator,
 )
 from scichain.io_handlers import (
+    build_academic_docx,
     read_pdf_pages,
     read_tabular,
     read_text_file,
     translate_docx_in_place,
-    write_docx_from_pages,
     write_tabular,
     write_text_file,
 )
+from scichain.languages import SUPPORTED_LANGUAGES
 from scichain.masker import ScientificMasker
 from scichain.pipeline import SciChainPipeline
 from scichain.validator import export_qa_report
@@ -44,7 +45,7 @@ def build_translator(
     backend: str,
     deepl_key: Optional[str] = None,
     nllb_model_dir: Optional[str] = None,
-    google_delay: float = 0.35,
+    google_delay: float = 0.6,
 ):
     backend = backend.lower().strip()
     if backend == "argos":
@@ -68,6 +69,44 @@ def build_translator(
 
 def _parse_chain(chain_str: str):
     return [c.strip() for c in chain_str.split(",") if c.strip()]
+
+
+@app.command("download-models")
+def download_models(
+    langs: Optional[str] = typer.Option(
+        None,
+        "--langs",
+        help="Comma-separated language codes to pre-download for offline Argos use (e.g. fr,de,es)",
+    ),
+    all_langs: bool = typer.Option(
+        False,
+        "--all",
+        help="Pre-download offline Argos packs for all 15 supported languages.",
+    ),
+):
+    """Pre-download offline Argos Translate models persistently for anytime offline use."""
+    if not all_langs and not langs:
+        raise typer.BadParameter("Specify --langs (e.g. --langs fr,de,es) or --all.")
+
+    target_langs = list(SUPPORTED_LANGUAGES.keys()) if all_langs else _parse_chain(langs or "")
+    for code in target_langs:
+        if code.lower() not in SUPPORTED_LANGUAGES:
+            raise typer.BadParameter(
+                f"Unsupported language '{code}'. Supported: {', '.join(sorted(SUPPORTED_LANGUAGES))}"
+            )
+
+    translator = ArgosTranslator(auto_install=True)
+    installed = translator.download_languages(
+        target_langs,
+        status_callback=lambda msg: console.print(f"[cyan]{msg}[/cyan]"),
+    )
+
+    tbl = Table(title="Installed Offline Argos Language Pairs")
+    tbl.add_column("From")
+    tbl.add_column("To")
+    for src, tgt in installed:
+        tbl.add_row(src.upper(), tgt.upper())
+    console.print(tbl)
 
 
 @app.command()
@@ -124,6 +163,9 @@ def translate(
     dnt_file: Path = typer.Option(DEFAULT_DNT_PATH, "--dnt-file", help="Path to DNT glossary (.txt or .csv)"),
     show_hops: bool = typer.Option(False, "--show-hops", help="Print intermediate hop outputs"),
     qa_report: Optional[Path] = typer.Option(None, "--qa-report", help="Optional path to export QA JSON report"),
+    docx_out: Optional[Path] = typer.Option(None, "--docx-out", help="Optional path to export a clean academic .docx"),
+    author: str = typer.Option("", "--author", help="Author metadata for academic .docx (blank for anonymous)"),
+    page_size: str = typer.Option("A4", "--page-size", help="Page size for .docx output: A4 or LETTER"),
 ):
     """Translate an English text string through 1-5 intermediate languages and back to English."""
     chain_list = _parse_chain(chain)
@@ -163,6 +205,15 @@ def translate(
         export_qa_report(report_payload, qa_report)
         console.print(f"[cyan]QA report written to:[/cyan] {qa_report}")
 
+    if docx_out is not None:
+        build_academic_docx(
+            res.final_text,
+            author=author,
+            page_size=page_size,
+            output_path=docx_out,
+        )
+        console.print(f"[cyan]Academic DOCX written to:[/cyan] {docx_out}")
+
 
 @app.command()
 def batch(
@@ -178,8 +229,10 @@ def batch(
     include_hops: bool = typer.Option(False, "--include-hops", help="Include hop-by-hop columns in CSV/XLSX output"),
     workers: Optional[int] = typer.Option(None, "--workers", help="Max concurrent workers for batch execution"),
     qa_report: Optional[Path] = typer.Option(None, "--qa-report", help="Optional path to export QA JSON report"),
+    author: str = typer.Option("", "--author", help="Author metadata for .docx output (blank for anonymous)"),
+    page_size: str = typer.Option("A4", "--page-size", help="Page size for academic .docx output: A4 or LETTER"),
 ):
-    """Batch translate .txt, .docx, .csv, or .xlsx files with SQLite checkpointing."""
+    """Batch translate .txt, .docx, .pdf, .csv, or .xlsx files with SQLite checkpointing."""
     chain_list = _parse_chain(chain)
     translator = build_translator(backend, deepl_key=deepl_key, nllb_model_dir=nllb_model_dir)
     masker = ScientificMasker(dnt_file=dnt_file if dnt_file.exists() else None)
@@ -189,7 +242,16 @@ def batch(
     if ext == ".txt":
         text = read_text_file(input_file)
         result = pipeline.translate_document(text, chain=chain_list, record_hops=False)
-        write_text_file(output_file, result["final_text"])
+        if output_file.suffix.lower() == ".docx":
+            build_academic_docx(
+                result["final_text"],
+                title=input_file.stem,
+                author=author,
+                page_size=page_size,
+                output_path=output_file,
+            )
+        else:
+            write_text_file(output_file, result["final_text"])
         qa_summary = result["qa_summary"]
     elif ext == ".docx":
         _, result = translate_docx_in_place(
@@ -201,6 +263,8 @@ def batch(
                 max_workers=workers,
             ),
             output_path=output_file,
+            title=input_file.stem,
+            author=author,
         )
         qa_summary = result["qa_summary"]
     elif ext == ".pdf":
@@ -212,10 +276,16 @@ def batch(
             max_workers=workers,
         )
         out_ext = output_file.suffix.lower()
+        joined = "\n\n".join(p for p in result["outputs"] if p and p.strip())
         if out_ext == ".docx":
-            write_docx_from_pages(result["outputs"], output_path=output_file)
+            build_academic_docx(
+                joined,
+                title=input_file.stem,
+                author=author,
+                page_size=page_size,
+                output_path=output_file,
+            )
         else:
-            joined = "\n\n".join(p for p in result["outputs"] if p and p.strip())
             write_text_file(output_file, joined)
         qa_summary = result["qa_summary"]
     elif ext in {".csv", ".xlsx"}:

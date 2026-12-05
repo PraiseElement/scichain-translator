@@ -13,8 +13,9 @@ dist/
 build/
 .pytest_cache/
 
-# Runtime SQLite checkpoints
+# Runtime SQLite checkpoints & local offline models
 .scichain_checkpoints/
+models/
 *.db
 *.db-wal
 *.db-shm

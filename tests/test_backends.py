@@ -107,7 +107,8 @@ def test_google_web_gtx_and_fallback_and_cloud_fast_fail(monkeypatch):
             return [[["Bonjour ", "Hello ", None, None], ["monde", "world", None, None]]]
 
     monkeypatch.setattr(
-        "scichain.engine.online_backend.requests.post",
+        t_web._session,
+        "post",
         lambda *a, **kw: _FakeGtxResp(),
     )
     assert t_web.translate("Hello world", "en", "fr") == "Bonjour monde"
@@ -116,7 +117,7 @@ def test_google_web_gtx_and_fallback_and_cloud_fast_fail(monkeypatch):
     def _broken_post(*a, **kw):
         raise ConnectionError("gtx blocked")
 
-    monkeypatch.setattr("scichain.engine.online_backend.requests.post", _broken_post)
+    monkeypatch.setattr(t_web._session, "post", _broken_post)
 
     fake_dt = types.ModuleType("deep_translator")
 
@@ -247,3 +248,56 @@ def test_pipeline_native_minibatch_and_single_row_retry():
     assert tr.batch_calls == 2  # 2 hops for 1 mini-batch of 3 rows
     assert tr.single_retry_calls == 1  # Only row 1 on hop 1 needed single-row retry
     assert any("Hop 1/2" in s for s in statuses)
+
+
+def test_argos_pivoted_hop_works_with_auto_install_false(monkeypatch):
+    class _FakeInstalledPkg:
+        def __init__(self, from_code, to_code):
+            self.from_code = from_code
+            self.to_code = to_code
+
+    installed_store = [
+        _FakeInstalledPkg("en", "fr"),
+        _FakeInstalledPkg("fr", "en"),
+        _FakeInstalledPkg("en", "de"),
+        _FakeInstalledPkg("de", "en"),
+    ]
+    index_calls = []
+
+    fake_pkg_mod = types.ModuleType("argostranslate.package")
+    fake_pkg_mod.get_installed_packages = lambda: list(installed_store)
+    fake_pkg_mod.update_package_index = lambda: index_calls.append("called")
+
+    fake_tr_mod = types.ModuleType("argostranslate.translate")
+    fake_tr_mod.get_translation_from_codes = lambda s, t: None
+    tr_calls = []
+
+    def _fake_translate(text, s, t):
+        tr_calls.append((s, t, text))
+        if (s, t) == ("fr", "en"):
+            return text.replace("ZXTERM001XZ", "ZXTERRM001XZ")
+        return f"{s}->{t}:{text}"
+
+    fake_tr_mod.translate = _fake_translate
+
+    fake_settings_mod = types.ModuleType("argostranslate.settings")
+    fake_settings_mod.package_dirs = []
+
+    fake_root = types.ModuleType("argostranslate")
+    fake_root.package = fake_pkg_mod
+    fake_root.translate = fake_tr_mod
+    fake_root.settings = fake_settings_mod
+
+    monkeypatch.setitem(sys.modules, "argostranslate", fake_root)
+    monkeypatch.setitem(sys.modules, "argostranslate.package", fake_pkg_mod)
+    monkeypatch.setitem(sys.modules, "argostranslate.translate", fake_tr_mod)
+    monkeypatch.setitem(sys.modules, "argostranslate.settings", fake_settings_mod)
+
+    argos = ArgosTranslator(auto_install=False)
+    argos.prepare_chain([("en", "fr"), ("fr", "de"), ("de", "en")])
+    # Confirm non-English pivot fr->de normalizes sentinel tokens at EN pivot without network index update
+    out = argos.translate("Bonjour ZXTERM001XZ", "fr", "de")
+    assert out == "en->de:Bonjour ZXTERM001XZ"
+    assert tr_calls[0] == ("fr", "en", "Bonjour ZXTERM001XZ")
+    assert tr_calls[1] == ("en", "de", "Bonjour ZXTERM001XZ")
+    assert index_calls == []

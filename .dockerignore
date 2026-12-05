@@ -4,5 +4,6 @@
 __pycache__
 *.pyc
 .scichain_checkpoints
+models
 *.db
 SciChain Translator — Software Development Document.pdf

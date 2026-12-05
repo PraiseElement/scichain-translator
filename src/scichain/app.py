@@ -18,10 +18,10 @@ from scichain.engine import (
     NLLBOfflineTranslator,
 )
 from scichain.io_handlers import (
+    build_academic_docx,
     dataframe_to_excel_bytes,
     read_pdf_pages,
     translate_docx_in_place,
-    write_docx_from_pages,
 )
 from scichain.languages import SUPPORTED_LANGUAGES
 from scichain.masker import ScientificMasker
@@ -194,6 +194,40 @@ with st.sidebar:
     route_display = " → ".join(["EN"] + [c.upper() for c in selected_chain] + ["EN"])
     st.info(f"**Active Route:** {route_display}")
 
+    if "Argos" in backend_choice:
+        with st.expander("📦 Offline Model Manager (Pre-Download)", expanded=False):
+            argos_mgr = get_cached_argos_translator()
+            try:
+                installed_pairs = argos_mgr.get_installed_pairs(force_refresh=True)
+                hop_list = ["en"] + selected_chain + ["en"]
+                for i in range(len(hop_list) - 1):
+                    s_code, t_code = hop_list[i], hop_list[i + 1]
+                    if (s_code, t_code) in installed_pairs:
+                        st.caption(f"✅ {s_code.upper()} → {t_code.upper()} installed locally")
+                    elif s_code != "en" and t_code != "en" and (s_code, "en") in installed_pairs and ("en", t_code) in installed_pairs:
+                        st.caption(f"✅ {s_code.upper()} → {t_code.upper()} ready (via EN pivot)")
+                    else:
+                        st.caption(f"⬇️ {s_code.upper()} → {t_code.upper()} not yet downloaded")
+
+                dl_langs = st.multiselect(
+                    "Languages to pre-download (saved permanently in models/argos)",
+                    options=lang_codes,
+                    default=list(dict.fromkeys(selected_chain)),
+                    format_func=lambda code: f"{SUPPORTED_LANGUAGES[code]} ({code.upper()})",
+                )
+                if st.button("⬇️ Pre-Download Selected Offline Languages"):
+                    if not dl_langs:
+                        st.warning("Select at least one language.")
+                    else:
+                        dl_status = st.empty()
+                        argos_mgr.download_languages(
+                            dl_langs,
+                            status_callback=lambda msg: dl_status.info(msg),
+                        )
+                        dl_status.success("Offline models downloaded and ready for anytime use!")
+            except Exception as exc:
+                st.caption(f"Offline manager unavailable: {exc}")
+
     st.divider()
     st.header("3. Scientific Term Protection")
     use_scispacy = st.checkbox("Use scispaCy NER (if installed)", value=True)
@@ -203,6 +237,11 @@ with st.sidebar:
         height=100,
     )
     custom_dnt = tuple(line.strip() for line in custom_dnt_raw.splitlines() if line.strip())
+
+    st.divider()
+    st.header("4. Academic DOCX Formatting")
+    doc_author = st.text_input("Author Metadata (leave blank for anonymous marking)", value="")
+    doc_page_size = st.selectbox("DOCX Page Size", options=["A4", "LETTER"], index=0)
 
 
 masker = get_cached_masker(
@@ -308,12 +347,25 @@ with tab_text:
 
         st.subheader("QA Summary")
         st.json(result["qa_summary"])
-        st.download_button(
-            "Download QA Audit Report (JSON)",
-            data=json.dumps(result["qa_summary"], indent=2).encode("utf-8"),
-            file_name="scichain_qa_report.json",
-            mime="application/json",
-        )
+        s_dl1, s_dl2 = st.columns(2)
+        with s_dl1:
+            st.download_button(
+                "Download Clean Academic DOCX",
+                data=build_academic_docx(
+                    result["final_text"],
+                    author=doc_author,
+                    page_size=doc_page_size,
+                ),
+                file_name="scichain_academic_output.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        with s_dl2:
+            st.download_button(
+                "Download QA Audit Report (JSON)",
+                data=json.dumps(result["qa_summary"], indent=2).encode("utf-8"),
+                file_name="scichain_qa_report.json",
+                mime="application/json",
+            )
 
         if single_state["show_hops"] and result["segments"]:
             with st.expander("View Hop-by-Hop Trace"):
@@ -492,6 +544,12 @@ with tab_batch:
                         "kind": "txt",
                         "qa_summary": res["qa_summary"],
                         "txt_bytes": res["final_text"].encode("utf-8"),
+                        "docx_bytes": build_academic_docx(
+                            res["final_text"],
+                            title=stem,
+                            author=doc_author,
+                            page_size=doc_page_size,
+                        ),
                         "qa_bytes": json.dumps(res["qa_summary"], indent=2).encode("utf-8"),
                         "stem": stem,
                     }
@@ -526,6 +584,8 @@ with tab_batch:
                             progress_callback=_docx_cb,
                             status_callback=lambda msg: status_box.info(msg),
                         ),
+                        title=stem,
+                        author=doc_author,
                     )
                     progress_bar.empty()
                     status_box.empty()
@@ -580,7 +640,12 @@ with tab_batch:
                     status_box.empty()
 
                     joined_txt = "\n\n".join(p for p in res["outputs"] if p and p.strip())
-                    docx_bytes = write_docx_from_pages(res["outputs"])
+                    docx_bytes = build_academic_docx(
+                        joined_txt,
+                        title=stem,
+                        author=doc_author,
+                        page_size=doc_page_size,
+                    )
                     st.session_state["last_batch_output"] = {
                         "filename": uploaded.name,
                         "kind": "pdf",
@@ -625,7 +690,7 @@ with tab_batch:
                         mime="application/json",
                     )
             elif kind == "txt":
-                dl_col1, dl_col2 = st.columns(2)
+                dl_col1, dl_col2, dl_col3 = st.columns(3)
                 with dl_col1:
                     st.download_button(
                         "Download Translated TXT",
@@ -634,6 +699,13 @@ with tab_batch:
                         mime="text/plain",
                     )
                 with dl_col2:
+                    st.download_button(
+                        "Download Clean Academic DOCX",
+                        data=batch_state["docx_bytes"],
+                        file_name=f"scichain_{b_stem}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                with dl_col3:
                     st.download_button(
                         "Download QA Report (JSON)",
                         data=batch_state["qa_bytes"],
