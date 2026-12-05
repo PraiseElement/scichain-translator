@@ -406,7 +406,7 @@ with tab_preview:
             }
             for e in mask_res.entities
         ])
-        st.dataframe(ent_df, use_container_width=True, hide_index=True)
+        st.dataframe(ent_df, width="stretch", hide_index=True)
     else:
         st.info("No scientific entities detected in the current text.")
 
@@ -426,7 +426,7 @@ with tab_preview:
                 "Consider Meta NLLB-200 for direct offline non-English hops."
             )
         hop_df = pd.DataFrame(route_info["hops"])
-        st.dataframe(hop_df, use_container_width=True, hide_index=True)
+        st.dataframe(hop_df, width="stretch", hide_index=True)
         vol = route_info["volume"]
         st.caption(
             f"Estimated volume: **{vol['source_chars']:,}** chars × **{vol['total_hops']}** hops = "
@@ -666,7 +666,7 @@ with tab_batch:
             kind = batch_state["kind"]
 
             if kind == "tabular":
-                st.dataframe(batch_state["preview_df"], use_container_width=True)
+                st.dataframe(batch_state["preview_df"], width="stretch")
                 dl_col1, dl_col2, dl_col3 = st.columns(3)
                 with dl_col1:
                     st.download_button(

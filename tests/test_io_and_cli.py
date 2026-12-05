@@ -182,3 +182,28 @@ def test_pdf_batch_to_docx_and_txt(tmp_path: Path, monkeypatch):
     )
     assert res_txt.exit_code == 0, res_txt.output
     assert "C6H12O6" in out_txt.read_text(encoding="utf-8")
+
+
+def test_streamlit_hot_reload_evicts_stale_scichain_modules(monkeypatch):
+    import importlib
+    import sys
+    import types
+
+    monkeypatch.setenv("_SCICHAIN_SKIP_AUTORUN", "1")
+    stale_io = types.ModuleType("scichain.io_handlers")
+    monkeypatch.setitem(sys.modules, "scichain.io_handlers", stale_io)
+    if hasattr(sys, "_scichain_mtime_snapshot"):
+        monkeypatch.delattr(sys, "_scichain_mtime_snapshot", raising=False)
+
+    root_str = str(Path(__file__).resolve().parents[1])
+    if root_str not in sys.path:
+        monkeypatch.syspath_prepend(root_str)
+
+    import streamlit_app
+
+    importlib.reload(streamlit_app)
+    assert "scichain.io_handlers" not in sys.modules
+
+    from scichain.io_handlers import build_academic_docx
+
+    assert callable(build_academic_docx)
